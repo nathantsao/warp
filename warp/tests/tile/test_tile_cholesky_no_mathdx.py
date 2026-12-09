@@ -284,6 +284,100 @@ def test_cholesky_lower_block_dim_1(test, device):
 
 
 # -----------------------------------------------------------------------------
+# Size sweep for the SYCL sub-group register, panel and four-lane paths. The
+# existing tests cover n=8 and n=32 (and n=33 for upper solves); mujoco_warp
+# factors with fill_mode="upper" and solves a vector RHS, so use the same API.
+# -----------------------------------------------------------------------------
+
+SWEEP_BATCH = 4
+SWEEP_RHS_COLUMNS = 8
+SWEEP_FACTOR_SIZES = (17, 27, 33, 40, 48, 64)
+SWEEP_MATRIX_SIZES = (17, 48, 64)
+
+
+def _make_factor_solve_kernel(size, dtype):
+    @wp.kernel(enable_backward=False, module="unique", module_options={"enable_mathdx_solver": False})
+    def kernel(gA: wp.array3d[dtype], gU: wp.array3d[dtype], gb: wp.array2d[dtype], gx: wp.array2d[dtype]):
+        world = wp.tid()
+        A = wp.tile_load(gA[world], shape=(size, size), storage="shared")
+        wp.tile_cholesky_inplace(A, fill_mode="upper")
+        wp.tile_store(gU[world], A)
+        b = wp.tile_load(gb[world], shape=size, storage="shared")
+        x = wp.tile_cholesky_solve(A, b, fill_mode="upper")
+        wp.tile_store(gx[world], x)
+
+    return kernel
+
+
+def _make_matrix_solve_kernel(size, dtype):
+    @wp.kernel(enable_backward=False, module="unique", module_options={"enable_mathdx_solver": False})
+    def kernel(gL: wp.array3d[dtype], gB: wp.array3d[dtype], gY: wp.array3d[dtype], gX: wp.array3d[dtype]):
+        world = wp.tid()
+        L = wp.tile_load(gL[world], shape=(size, size), storage="shared")
+        B = wp.tile_load(gB[world], shape=(size, SWEEP_RHS_COLUMNS), storage="shared")
+        wp.tile_store(gY[world], wp.tile_lower_solve(L, B))
+        wp.tile_store(gX[world], wp.tile_cholesky_solve(L, B))
+
+    return kernel
+
+
+def _sweep_tolerances(np_dtype):
+    return (2e-5, 2e-6) if np_dtype == np.float32 else (1e-10, 1e-12)
+
+
+def test_cholesky_factor_solve_size_sweep(test, device):
+    for np_dtype, wp_dtype in ((np.float32, wp.float32), (np.float64, wp.float64)):
+        rtol, atol = _sweep_tolerances(np_dtype)
+        for size in SWEEP_FACTOR_SIZES:
+            rng = np.random.default_rng(size)
+            base = rng.standard_normal((SWEEP_BATCH, size, size))
+            A_np = base @ np.swapaxes(base, 1, 2) + size * np.eye(size)
+            b_np = rng.standard_normal((SWEEP_BATCH, size))
+            A = wp.array(A_np.astype(np_dtype), dtype=wp_dtype, device=device)
+            b = wp.array(b_np.astype(np_dtype), dtype=wp_dtype, device=device)
+            U = wp.zeros((SWEEP_BATCH, size, size), dtype=wp_dtype, device=device)
+            x = wp.zeros((SWEEP_BATCH, size), dtype=wp_dtype, device=device)
+
+            kernel = _make_factor_solve_kernel(size, wp_dtype)
+            wp.launch_tiled(kernel, dim=SWEEP_BATCH, inputs=[A, U, b, x], block_dim=TILE_DIM, device=device)
+
+            # The kernel factors and solves the float32 or float64 inputs, so use them for the reference.
+            A_ref = A.numpy().astype(np.float64)
+            U_ref = np.swapaxes(np.linalg.cholesky(A_ref), 1, 2)
+            x_ref = np.linalg.solve(A_ref, b.numpy().astype(np.float64)[..., None])[..., 0]
+            label = f"{np_dtype.__name__} n={size}"
+            np.testing.assert_allclose(U.numpy(), U_ref, rtol=rtol, atol=atol, err_msg=f"{label} factor")
+            np.testing.assert_allclose(x.numpy(), x_ref, rtol=rtol, atol=atol, err_msg=f"{label} solve")
+
+
+def test_matrix_solve_size_sweep(test, device):
+    for np_dtype, wp_dtype in ((np.float32, wp.float32), (np.float64, wp.float64)):
+        rtol, atol = _sweep_tolerances(np_dtype)
+        for size in SWEEP_MATRIX_SIZES:
+            rng = np.random.default_rng(100 + size)
+            base = rng.standard_normal((SWEEP_BATCH, size, size))
+            A_np = base @ np.swapaxes(base, 1, 2) + size * np.eye(size)
+            L = wp.array(np.linalg.cholesky(A_np).astype(np_dtype), dtype=wp_dtype, device=device)
+            B = wp.array(
+                rng.standard_normal((SWEEP_BATCH, size, SWEEP_RHS_COLUMNS)).astype(np_dtype),
+                dtype=wp_dtype,
+                device=device,
+            )
+            Y = wp.zeros(B.shape, dtype=wp_dtype, device=device)
+            X = wp.zeros(B.shape, dtype=wp_dtype, device=device)
+
+            kernel = _make_matrix_solve_kernel(size, wp_dtype)
+            wp.launch_tiled(kernel, dim=SWEEP_BATCH, inputs=[L, B, Y, X], block_dim=TILE_DIM, device=device)
+
+            L_ref = L.numpy().astype(np.float64)
+            forward_ref = np.linalg.solve(L_ref, B.numpy().astype(np.float64))
+            full_ref = np.linalg.solve(np.swapaxes(L_ref, 1, 2), forward_ref)
+            label = f"{np_dtype.__name__} n={size}"
+            np.testing.assert_allclose(Y.numpy(), forward_ref, rtol=rtol, atol=atol, err_msg=f"{label} lower")
+            np.testing.assert_allclose(X.numpy(), full_ref, rtol=rtol, atol=atol, err_msg=f"{label} full")
+
+
+# -----------------------------------------------------------------------------
 # Suite registration
 # -----------------------------------------------------------------------------
 
@@ -319,6 +413,21 @@ for name, func in cholesky_tests:
         check_output=False,
         enable_cpu_blocks=True,
     )
+
+add_function_test(
+    TestTileCholeskyNoMathDx,
+    "test_cholesky_factor_solve_size_sweep",
+    test_cholesky_factor_solve_size_sweep,
+    devices=get_sycl_test_devices(),
+    check_output=False,
+)
+add_function_test(
+    TestTileCholeskyNoMathDx,
+    "test_matrix_solve_size_sweep",
+    test_matrix_solve_size_sweep,
+    devices=get_sycl_test_devices(),
+    check_output=False,
+)
 
 
 if __name__ == "__main__":

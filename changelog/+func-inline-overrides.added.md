@@ -1,0 +1,1 @@
+Add the `override` mapping to `wp.func` for explicit backend-specific Boolean inline settings, such as `override={"sycl": False}`. Overrides take precedence over `inline`, apply to generated adjoints and custom gradient/replay functions, and participate in stable module cache hashes. Unlisted backends retain the existing default hint or compiler-chosen behavior.

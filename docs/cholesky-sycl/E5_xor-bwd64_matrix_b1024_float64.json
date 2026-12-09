@@ -1,0 +1,75 @@
+{
+  "label": "E5_xor-bwd64",
+  "device": "sycl:1",
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "dtype": "float64",
+  "batch": 1024,
+  "rhs_columns": 8,
+  "warmup": 10,
+  "repeats": 100,
+  "samples": 7,
+  "complete": true,
+  "timing": "GPU event interval per solve-only launch, including inter-launch submission gaps",
+  "results": [
+    {
+      "operation": "lower_solve",
+      "size": 48,
+      "block_dim": 32,
+      "median_ms": 0.4296109390258789,
+      "samples_ms": [
+        0.5012135314941406,
+        0.4292760467529297,
+        0.42956249237060545,
+        0.4296109390258789,
+        0.42965518951416015,
+        0.4296661376953125,
+        0.4296010589599609
+      ]
+    },
+    {
+      "operation": "cholesky_solve",
+      "size": 48,
+      "block_dim": 32,
+      "median_ms": 1.433707275390625,
+      "samples_ms": [
+        1.433707275390625,
+        1.433171844482422,
+        1.4335749816894532,
+        1.4337135314941407,
+        1.4341151428222656,
+        1.433668212890625,
+        1.4339901733398437
+      ]
+    },
+    {
+      "operation": "lower_solve",
+      "size": 64,
+      "block_dim": 32,
+      "median_ms": 1.3146124267578125,
+      "samples_ms": [
+        1.3100697326660156,
+        1.3146124267578125,
+        1.3110781860351564,
+        1.317745361328125,
+        1.3116749572753905,
+        1.3178021240234374,
+        1.3162046813964843
+      ]
+    },
+    {
+      "operation": "cholesky_solve",
+      "size": 64,
+      "block_dim": 32,
+      "median_ms": 3.5937509155273437,
+      "samples_ms": [
+        3.590939636230469,
+        3.5937509155273437,
+        3.589310302734375,
+        3.594285888671875,
+        3.592548828125,
+        3.594427185058594,
+        3.596689453125
+      ]
+    }
+  ]
+}

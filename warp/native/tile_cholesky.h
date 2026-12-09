@@ -9,11 +9,11 @@
 //
 //   tile_cholesky  (factorization)
 //     n   mathdx (us)   scalar (us)   scalar/mathdx   SYCL B70 (us)*
-//     4         15.0          15.9         1.06x         16.1-19.0
-//     8         16.1          19.0         1.18x         15.4-16.5
-//    16         18.1          27.5         1.52x              24.3
-//    32         25.3          53.9         2.13x        84.9-113.9
-//    64         54.3         159.4         2.94x             244.0
+//     4         15.0          15.9         1.06x         19.2-25.4
+//     8         16.1          19.0         1.18x         20.3-21.5
+//    16         18.1          27.5         1.52x         19.2-25.6
+//    32         25.3          53.9         2.13x         33.1-43.2
+//    64         54.3         159.4         2.94x        250.1-252.4
 //   adj_tile_cholesky  (Murray 2016 derivative, gemm + 2 trsm composition)
 //     measured indirectly via tile_cholesky_solve (n=8, m_rhs=8, batch=64):
 //     mathdx 16.7us, scalar 21.1us, 1.27x; widens to 4.4x at n=64.
@@ -31,12 +31,11 @@
 // `enable_mathdx_solver=False` (or globally via
 // `wp.config.enable_mathdx_solver = False`).
 //
-// * SYCL: Arc Pro B70, block_dim=32, batch=64.
-// n<=32 figures are from the original baseline. The n=64 result uses the
-// unchanged 8-column right-looking blocked path, remeasured on 2026-11-16.
-// Its 244.0 us is about 4.5x the historical L40 mathdx time of 54.3 us.
-// Ranges span medians from two runs; n=64 is one run. Each run uses
-// 10 warmups and 7 samples of 100 launches, all in FP64.
+// * SYCL: Arc Pro B70, FP64, block_dim=32, batch=64.
+// Remeasured on the current tree (E1/E4/E9 kept). n=64 uses the panel-size-8
+// right-looking blocked path; its 250.1-252.4 us is about 4.6x the historical
+// L40 mathdx time of 54.3 us. Ranges span the medians of two runs. Each run
+// uses 10 warmups and 7 samples of 100 launches.
 // GPU event intervals include submission gaps; JIT and host copies excluded.
 // Provisional, non-isolated timings with substantial variability. Historical
 // L40 timing/workload provenance is incomplete: these are not matched-GPU
@@ -104,7 +103,7 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
 
     // Custom SYCL kernel
 #if defined(__SYCL_DEVICE_ONLY__)
-    if constexpr ((sizeof(T) == 4 || sizeof(T) == 8) && n > 32 && n <= 96) {
+    if constexpr ((sizeof(T) == 4 || sizeof(T) == 8) && n > 32 && n <= 96 && !(sizeof(T) == 4 && n <= 40)) {
         constexpr int panel_size = 8;
         for (int element = WP_TILE_THREAD_IDX; element < n * n; element += WP_TILE_BLOCK_DIM) {
             const int row = element / n;
@@ -143,12 +142,28 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
                 }
             }
             WP_TILE_SYNC();
-            for (int row = panel_end + WP_TILE_THREAD_IDX; row < n; row += WP_TILE_BLOCK_DIM) {
-                for (int column = panel_end; column <= row; ++column) {
-                    T value = Out.data(idx(row, column));
-                    for (int previous = panel; previous < panel_end; ++previous)
-                        value -= Out.data(idx(row, previous)) * Out.data(idx(column, previous));
-                    Out.data(idx(row, column)) = value;
+            if (panel_end - panel == panel_size) {
+                for (int row = panel_end + WP_TILE_THREAD_IDX; row < n; row += WP_TILE_BLOCK_DIM) {
+                    T row_values[panel_size];
+#pragma unroll
+                    for (int p = 0; p < panel_size; ++p)
+                        row_values[p] = Out.data(idx(row, panel + p));
+                    for (int column = panel_end; column <= row; ++column) {
+                        T value = Out.data(idx(row, column));
+#pragma unroll
+                        for (int p = 0; p < panel_size; ++p)
+                            value -= row_values[p] * Out.data(idx(column, panel + p));
+                        Out.data(idx(row, column)) = value;
+                    }
+                }
+            } else {
+                for (int row = panel_end + WP_TILE_THREAD_IDX; row < n; row += WP_TILE_BLOCK_DIM) {
+                    for (int column = panel_end; column <= row; ++column) {
+                        T value = Out.data(idx(row, column));
+                        for (int previous = panel; previous < panel_end; ++previous)
+                            value -= Out.data(idx(row, previous)) * Out.data(idx(column, previous));
+                        Out.data(idx(row, column)) = value;
+                    }
                 }
             }
             WP_TILE_SYNC();
@@ -162,10 +177,101 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
         WP_TILE_SYNC();
         return;
     }
-    if constexpr ((sizeof(T) == 4 || sizeof(T) == 8) && n >= 16 && n <= 32) {
+    if constexpr ((sizeof(T) == 4 || sizeof(T) == 8) && n >= 16 && (n <= 32 || (sizeof(T) == 4 && n <= 40))) {
         constexpr int row_slots = (n + 15) / 16;
         auto subgroup = wp::sycl_work_item().get_sub_group();
         const int width = int(subgroup.get_local_linear_range());
+        auto factor_with_constant_width = [&](auto width_constant) {
+            constexpr int W = decltype(width_constant)::value;
+            const int lane = int(subgroup.get_local_linear_id());
+            const bool active = subgroup.get_group_linear_id() == 0;
+            T rows[row_slots][n] = {};
+            if (active) {
+#pragma unroll
+                for (int slot = 0; slot < row_slots; ++slot) {
+                    const int row = lane + slot * W;
+                    if (row < n) {
+#pragma unroll
+                        for (int k = 0; k < n; ++k) {
+                            if (k <= row)
+                                rows[slot][k] = A.data(idx(row, k));
+                        }
+                    }
+                }
+            }
+            WP_TILE_SYNC();
+            if (active) {
+#pragma unroll
+                for (int j = 0; j < n; ++j) {
+                    const int owner = j % W;
+                    const int pivot_slot = j / W;
+                    T diagonal = T {};
+                    if (lane == owner) {
+#pragma unroll
+                        for (int slot = 0; slot < row_slots; ++slot) {
+                            if (slot == pivot_slot) {
+                                diagonal = rows[slot][j];
+#pragma unroll
+                                for (int k = 0; k < j; ++k) {
+                                    T value = rows[slot][k];
+                                    diagonal -= value * value;
+                                }
+                            }
+                        }
+                        diagonal = wp::sqrt(diagonal);
+                    }
+                    diagonal = sycl::group_broadcast(subgroup, diagonal, owner);
+                    T sums[row_slots];
+#pragma unroll
+                    for (int slot = 0; slot < row_slots; ++slot)
+                        sums[slot] = rows[slot][j];
+#pragma unroll
+                    for (int k = 0; k < j; ++k) {
+                        T value = T {};
+#pragma unroll
+                        for (int slot = 0; slot < row_slots; ++slot) {
+                            if (slot == pivot_slot)
+                                value = rows[slot][k];
+                        }
+                        T coefficient = sycl::group_broadcast(subgroup, value, owner);
+#pragma unroll
+                        for (int slot = 0; slot < row_slots; ++slot) {
+                            if (lane + slot * W > j)
+                                sums[slot] -= rows[slot][k] * coefficient;
+                        }
+                    }
+                    T inverse = T(1) / diagonal;
+#pragma unroll
+                    for (int slot = 0; slot < row_slots; ++slot) {
+                        const int row = lane + slot * W;
+                        if (row == j)
+                            rows[slot][j] = diagonal;
+                        else if (row > j)
+                            rows[slot][j] = sums[slot] * inverse;
+                    }
+                }
+#pragma unroll
+                for (int slot = 0; slot < row_slots; ++slot) {
+                    const int row = lane + slot * W;
+                    if (row < n) {
+#pragma unroll
+                        for (int k = 0; k < n; ++k)
+                            Out.data(idx(row, k)) = k <= row ? rows[slot][k] : T {};
+                    }
+                }
+            }
+            WP_TILE_SYNC();
+        };
+        if constexpr (n > 16) {
+            if (width == 16) {
+                factor_with_constant_width(std::integral_constant<int, 16> {});
+                return;
+            }
+            if (width == 32) {
+                factor_with_constant_width(std::integral_constant<int, 32> {});
+                return;
+            }
+        }
         if (width >= 16) {
             const int lane = int(subgroup.get_local_linear_id());
             const bool active = subgroup.get_group_linear_id() == 0;

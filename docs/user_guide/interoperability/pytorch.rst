@@ -55,6 +55,45 @@ blocking. Converting a stream between frameworks preserves its blocking
 behavior. For a detailed explanation and its implications, see
 :ref:`nonblocking_streams`.
 
+Shared Torch XPU Queue
+---------------------
+
+Enable :func:`warp.set_torch_stream_enabled` once per Torch XPU device to run
+default Warp operations on Torch's current in-order queue. The imported queue
+is a copy of the same underlying SYCL queue, not an independent execution queue:
+
+.. code:: python
+
+    wp.set_torch_stream_enabled("xpu:0")
+    warp_device = wp.device_from_torch("xpu:0")
+    with wp.ScopedDevice(warp_device):
+        array = wp.zeros(1024)
+        tensor = wp.to_torch(array)
+        tensor.fill_(3.0)
+        array.fill_(6.0)
+        tensor.add_(1.0)
+
+Kernels, fills, copies, allocations, and graph replay use the shared queue.
+Warp observes Torch's current queue at its stream and native-context boundaries.
+When that queue changes, a device-side dependency orders it after preceding
+Warp work. No host synchronization is added. Queue wrappers are cached while the
+current queue is resolved dynamically.
+
+Explicit Warp streams, including :class:`warp.ScopedStream`, take precedence.
+Their existing synchronization options and defaults are unchanged. Queue changes
+during capture raise an error; graph replay can use another shared queue.
+Disable sharing outside explicit stream scopes with
+``wp.set_torch_stream_enabled("xpu:0", False)`` to restore the previous stream.
+CPU and CUDA execution is unchanged.
+
+This opt-in, device-wide policy is intended for sequential host submission. It
+does not synchronize arbitrary queues or concurrent host threads. Torch reads
+on another queue still need a Torch stream dependency before accessing cached
+views, and work on explicit Warp streams requires the usual handoff. This is
+shared-queue ordering, not CUDA's legacy default-stream synchronization rule.
+
+.. autofunction:: warp.set_torch_stream_enabled
+
 Intel XPU and SYCL
 -----------------
 

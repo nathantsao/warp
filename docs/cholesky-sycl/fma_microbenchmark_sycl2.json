@@ -1,0 +1,20 @@
+{
+  "device": "sycl:2",
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "results": [
+    {
+      "dtype": "float32",
+      "throughput_ms": 5.917811870574951,
+      "mul_add_gflops": 5670.0741310892645,
+      "latency_ms": 0.4181250035762787,
+      "dependent_mul_add_ns": 20.906250178813934
+    },
+    {
+      "dtype": "float64",
+      "throughput_ms": 47.42156219482422,
+      "mul_add_gflops": 707.5775332357622,
+      "latency_ms": 0.6185939908027649,
+      "dependent_mul_add_ns": 30.929699540138245
+    }
+  ]
+}

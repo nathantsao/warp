@@ -1,0 +1,1 @@
+Flush SYCL graph printing during replay by recording printing kernels in ordinary command-graph segments and waiting for their queues, avoiding output deferred until process teardown while retaining native recording and asynchronous replay for other kernels.

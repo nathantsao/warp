@@ -1,0 +1,1 @@
+Add `warp.set_torch_stream_enabled()` to opt SYCL devices into sharing Torch's current in-order XPU queue for default Warp operations, with device-side queue handoffs and unchanged explicit-stream, CPU, and CUDA behavior.
